@@ -417,6 +417,7 @@ SET(PathPythonBaseGenerator_SRCS
     Path/Base/Generator/directional_facing.py
     Path/Base/Generator/bidirectional_facing.py
     Path/Base/Generator/helix.py
+    Path/Base/Generator/linking.py
     Path/Base/Generator/rotation.py
     Path/Base/Generator/tapping.py
     Path/Base/Generator/threadmilling.py
@@ -501,7 +502,7 @@ SET(Tests_SRCS
     CAMTests/TestGrblPost.py
     CAMTests/TestGrblLegacyPost.py
     CAMTests/TestLinuxCNCPost.py
-    CAMTests/TestLinuxCNCLegacyPost.py
+    CAMTests/TestLinkingGenerator.py
     CAMTests/TestMach3Mach4Post.py
     CAMTests/TestMach3Mach4LegacyPost.py
     CAMTests/TestMassoG3Post.py
