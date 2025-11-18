@@ -527,4 +527,11 @@ QString MDIView::buildWindowTitle() const
     return windowTitle;
 }
 
+void MDIView::setWindowTitle(const QString &title)
+{
+    QString newer_title = title;
+    newer_title.replace('&', QStringLiteral("&&"));
+    QMainWindow::setWindowTitle(newer_title);
+}
+
 #include "moc_MDIView.cpp"
