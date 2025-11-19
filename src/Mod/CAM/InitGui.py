@@ -143,7 +143,6 @@ class CAMWorkbench(Workbench):
         twodopcmdlist = [
             "CAM_Profile",
             "CAM_Pocket_Shape",
-            "CAM_MillFace",
             "CAM_MillFacing",
             "CAM_Helix",
             "CAM_Adaptive",

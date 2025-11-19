@@ -54,6 +54,10 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
             self.passExtensionSpinBox = PathGuiUtil.QuantitySpinBox(
                 self.form.passExtension, obj, "PassExtension"
             )
+        if hasattr(obj, "StockExtension"):
+            self.stockExtensionSpinBox = PathGuiUtil.QuantitySpinBox(
+                self.form.stockExtension, obj, "StockExtension"
+            )
 
     def getForm(self):
         Path.Log.track()
@@ -97,6 +101,8 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         self.materialAllowanceSpinBox.updateProperty()
         if hasattr(obj, "PassExtension"):
             self.passExtensionSpinBox.updateProperty()
+        if hasattr(obj, "StockExtension"):
+            self.stockExtensionSpinBox.updateProperty()
 
     def setFields(self, obj):
         """setFields(obj) ... transfers obj's property values to UI"""
@@ -125,6 +131,8 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         self.materialAllowanceSpinBox.updateWidget()
         if hasattr(self, "passExtensionSpinBox"):
             self.passExtensionSpinBox.updateWidget()
+        if hasattr(self, "stockExtensionSpinBox"):
+            self.stockExtensionSpinBox.updateWidget()
 
     def getSignalsForUpdate(self, obj):
         """getSignalsForUpdate(obj) ... return list of signals for updating obj"""
@@ -136,6 +144,8 @@ class TaskPanelOpPage(PathOpGui.TaskPanelPage):
         signals.append(self.form.materialAllowance.editingFinished)
         if hasattr(self.form, "passExtension"):
             signals.append(self.form.passExtension.editingFinished)
+        if hasattr(self.form, "stockExtension"):
+            signals.append(self.form.stockExtension.editingFinished)
         # Qt 6 compatibility for checkbox state change
         if hasattr(self.form.reverse, "checkStateChanged"):  # Qt >= 6.7.0
             signals.append(self.form.reverse.checkStateChanged)

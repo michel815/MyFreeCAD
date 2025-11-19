@@ -198,13 +198,36 @@
        </widget>
       </item>
       <item row="5" column="0">
+       <widget class="QLabel" name="stockExtension_label">
+        <property name="text">
+         <string>Stock Extension</string>
+        </property>
+       </widget>
+      </item>
+      <item row="5" column="1">
+       <widget class="Gui::QuantitySpinBox" name="stockExtension">
+        <property name="toolTip">
+         <string>Extends the boundary in both direction</string>
+        </property>
+        <property name="alignment">
+         <set>Qt::AlignRight|Qt::AlignTrailing|Qt::AlignVCenter</set>
+        </property>
+        <property name="minimum">
+         <double>0.000000000000000</double>
+        </property>
+        <property name="maximum">
+         <double>999999999.000000000000000</double>
+        </property>
+       </widget>
+      </item>
+      <item row="6" column="0">
        <widget class="QLabel" name="materialAllowance_label">
         <property name="text">
          <string>Material Allowance</string>
         </property>
        </widget>
       </item>
-      <item row="5" column="1">
+      <item row="6" column="1">
        <widget class="Gui::QuantitySpinBox" name="materialAllowance">
         <property name="toolTip">
          <string>Stock to leave for the operation</string>

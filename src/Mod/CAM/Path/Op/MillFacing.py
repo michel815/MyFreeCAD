@@ -174,6 +174,15 @@ class ObjectMillFacing(PathOp.ObjectOp):
                 ),
             ),
             (
+                "App::PropertyDistance",
+                "StockExtension",
+                "Facing",
+                QtCore.QT_TRANSLATE_NOOP(
+                    "App::Property",
+                    "Extends the boundary in both direction.",
+                ),
+            ),
+            (
                 "App::PropertyBool",
                 "Reverse",
                 "Facing",
@@ -325,6 +334,24 @@ class ObjectMillFacing(PathOp.ObjectOp):
             obj.PassExtension.Value if hasattr(obj, "PassExtension") else tool_diameter * 0.5
         )
         retract_height = obj.SafeHeight.Value
+
+        if hasattr(obj, "StockExtension"):
+            Path.Log.debug(f"Stock extension: {obj.StockExtension.Value}")
+            stock_extension = obj.StockExtension.Value
+        else:
+            Path.Log.debug("No stock extension found")
+            stock_extension = 0.0
+
+        # Expand the original wire to include stock extension
+        if stock_extension > 0.0:
+            Path.Log.debug(f"Expanding wire by stock extension: {stock_extension}")
+            try:
+                expanded_wire = original_wire.makeOffset2D(stock_extension)
+                original_wire = expanded_wire
+                Path.Log.debug(f"Expanded wire vertices: {len(original_wire.Vertexes)}")
+            except Exception as e:
+                Path.Log.error(f"Error expanding wire with stock extension: {e}")
+                Path.Log.warning("Using original wire without expansion")
 
         Path.Log.debug(
             f"Milling direction: {milling_direction}, StepOver: {obj.StepOver}, stepover_percent: {stepover_percent}"
