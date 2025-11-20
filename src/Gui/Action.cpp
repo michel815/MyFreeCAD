@@ -937,8 +937,8 @@ void RecentFilesAction::setFiles(const QStringList& files)
     for (int index = 0; index < numRecentFiles; index++) {
         QString numberLabel = numberToLabel(index + 1);
         QFileInfo fi(files[index]);
-        QString file_name = fi.fileName();
-        file_name.replace('&', QStringLiteral("&&"));
+        QString fileName = fi.fileName();
+        fileName.replace('&', QStringLiteral("&&"));
         recentFiles[index]->setText(QStringLiteral("%1 %2").arg(numberLabel, file_name));
         recentFiles[index]->setStatusTip(tr("Open file %1").arg(files[index]));
         recentFiles[index]->setToolTip(files[index]);  // set the full name that we need later for saving
