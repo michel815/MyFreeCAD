@@ -27,10 +27,10 @@ Directional (unidirectional) facing toolpath generator.
 This module implements the unidirectional clearing pattern that cuts in the same
 direction for every pass, providing consistent surface finish.
 
-Feed moves (cutting) are aligned with the angle_degrees argument direction. 
+Feed moves (cutting) are aligned with the angle_degrees argument direction.
 
 At the end of each cutting pass, the cutter retracts to safe height and moves laterally to
-the start position of the next pass. 
+the start position of the next pass.
 
 This strategy always maintains either climb or conventional milling direction.
 """
@@ -73,7 +73,12 @@ def directional(
     min_s, max_s = facing_common.project_bounds(polygon, primary_vec, origin)
     min_t, max_t = facing_common.project_bounds(polygon, step_vec, origin)
 
-    if not (math.isfinite(min_s) and math.isfinite(max_s) and math.isfinite(min_t) and math.isfinite(max_t)):
+    if not (
+        math.isfinite(min_s)
+        and math.isfinite(max_s)
+        and math.isfinite(min_t)
+        and math.isfinite(max_t)
+    ):
         Path.Log.error("Directional: non-finite projection bounds; aborting")
         return []
 
@@ -121,7 +126,9 @@ def directional(
 
         for s0, s1 in intervals:
             tool_radius = tool_diameter / 2.0
-            engagement_offset = facing_common.calculate_engagement_offset(tool_diameter, stepover_percent)
+            engagement_offset = facing_common.calculate_engagement_offset(
+                tool_diameter, stepover_percent
+            )
             total_extension = pass_extension + tool_radius + engagement_offset
 
             start_s = s0 - total_extension
@@ -156,10 +163,14 @@ def directional(
                     commands.append(Path.Command("G0", {"X": start_point.x, "Y": start_point.y}))
                     commands.append(Path.Command("G0", {"Z": z}))
                 else:
-                    commands.append(Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z}))
+                    commands.append(
+                        Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z})
+                    )
 
             else:
-                commands.append(Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z}))
+                commands.append(
+                    Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z})
+                )
 
             commands.append(Path.Command("G1", {"X": end_point.x, "Y": end_point.y, "Z": z}))
             kept_segments += 1

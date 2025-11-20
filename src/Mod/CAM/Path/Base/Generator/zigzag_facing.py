@@ -227,7 +227,12 @@ def zigzag(
     min_s, max_s = facing_common.project_bounds(polygon, primary_vec, origin)
     min_t, max_t = facing_common.project_bounds(polygon, step_vec, origin)
 
-    if not (math.isfinite(min_s) and math.isfinite(max_s) and math.isfinite(min_t) and math.isfinite(max_t)):
+    if not (
+        math.isfinite(min_s)
+        and math.isfinite(max_s)
+        and math.isfinite(min_t)
+        and math.isfinite(max_t)
+    ):
         Path.Log.error("Zigzag: non-finite projection bounds; aborting")
         return []
 
@@ -262,11 +267,15 @@ def zigzag(
     Path.Log.debug(f"Zigzag (fixed): {len(step_positions)} passes generated")
 
     # Determine if first pass should cut negative primary direction to maintain climb/conventional preference
-    base_negative = (milling_direction == "climb") ^ reverse   # True → negative primary for first pass
+    base_negative = (
+        milling_direction == "climb"
+    ) ^ reverse  # True → negative primary for first pass
 
     # Fixed full-length passes (same as original, works perfectly for rectangles/convex shapes)
-    total_extension = pass_extension + tool_radius + facing_common.calculate_engagement_offset(
-        tool_diameter, stepover_percent
+    total_extension = (
+        pass_extension
+        + tool_radius
+        + facing_common.calculate_engagement_offset(tool_diameter, stepover_percent)
     )
     start_s = min_s - total_extension
     end_s = max_s + total_extension

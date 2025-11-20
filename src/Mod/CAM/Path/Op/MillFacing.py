@@ -322,7 +322,9 @@ class ObjectMillFacing(PathOp.ObjectOp):
             Path.Log.error("No stock found for facing operation")
             raise ValueError("No stock found for facing operation")
 
-        boundary_wire = boundary_wire.makeOffset2D(obj.StockExtension.Value, 2) #offset with interesection joins
+        boundary_wire = boundary_wire.makeOffset2D(
+            obj.StockExtension.Value, 2
+        )  # offset with interesection joins
 
         # Determine milling direction
         milling_direction = "climb" if obj.CutMode == "Climb" else "conventional"
@@ -395,7 +397,7 @@ class ObjectMillFacing(PathOp.ObjectOp):
 
         # clear commandlist
         self.commandlist = []
-        
+
         # Be safe. Add first G0 to clearance height
         targetZ = obj.ClearanceHeight.Value
         self.commandlist.append(Path.Command("G0", {"Z": targetZ}))
