@@ -171,7 +171,6 @@ def generate_layer_path(
 
     return commands
 
-
 def spiral(
     polygon,
     tool_diameter,
@@ -181,37 +180,25 @@ def spiral(
     angle_degrees=None,
 ):
     """
-    Generate a spiral clearing pattern for rectangular polygons.
+    Generate a spiral clearing pattern for rectangular polygons with guaranteed full coverage.
 
-    Args:
-        polygon: The rectangular polygon boundary to clear
-        tool_diameter: Diameter of the cutting tool
-        stepover_percent: Stepover as percentage of tool diameter
-        milling_direction: "climb" or "conventional" - spiral rotation direction
-        reverse: Reverse the starting corner
-        angle_degrees: Angle in degrees to rotate the cutting direction
-
-    Returns:
-        List of Path.Command objects representing the toolpath
+    The radial stepover is automatically adjusted (slightly if required to ensure the tool edge reaches exactly the center
+    in the limiting direction. This eliminates any uncleared areas in the center regardless of stepover% value.
+    First engagement is preserved exactly at the requested percentage.
     """
     import math
+    import Path
+    import FreeCAD
+    from . import facing_common
 
-    # Get primary and step vectors from angle
     theta = float(angle_degrees) if angle_degrees is not None else 0.0
     primary_vec, step_vec = facing_common.unit_vectors_from_angle(theta)
-    # Normalize defensively
-    primary_vec = FreeCAD.Vector(primary_vec).multiply(1.0 / (primary_vec.Length or 1.0))
-    step_vec = FreeCAD.Vector(step_vec).multiply(1.0 / (step_vec.Length or 1.0))
+    primary_vec = FreeCAD.Vector(primary_vec).normalize()
+    step_vec = FreeCAD.Vector(step_vec).normalize()
 
-    Path.Log.debug(
-        f"tool_diameter: {tool_diameter}, stepover_percent: {stepover_percent}, angle: {theta}, milling_direction: {milling_direction}"
-    )
-
-    # Extract polygon corners
     polygon_info = facing_common.extract_polygon_geometry(polygon)
     corners = polygon_info["corners"]
 
-    # Project polygon onto primary/step axes to get bounds
     origin = facing_common.select_starting_corner(corners, primary_vec, step_vec, "climb")
     min_s, max_s = facing_common.project_bounds(polygon, primary_vec, origin)
     min_t, max_t = facing_common.project_bounds(polygon, step_vec, origin)
@@ -219,149 +206,100 @@ def spiral(
     primary_length = max_s - min_s
     step_length = max_t - min_t
 
-    # Spiral generation always works from the minimum projection corner
-    # to ensure consistent inward offset calculations
-    start_corner = facing_common.select_starting_corner(corners, primary_vec, step_vec, "climb")
+    tool_radius = tool_diameter / 2.0
+    stepover_dist = tool_diameter * (stepover_percent / 100.0)
+    if stepover_dist > tool_diameter * 1.000001:
+        stepover_dist = tool_diameter
 
-    # Calculate stepover distance and engagement offset
-    stepover = tool_diameter * stepover_percent / 100.0
-    engagement_offset = facing_common.calculate_engagement_offset(tool_diameter, stepover_percent)
+    # Calculate adjusted stepover to guarantee center coverage
+    starting_inset = tool_radius - stepover_dist
+    limiting_half = min(primary_length, step_length) / 2.0
+    total_radial_distance = limiting_half - tool_radius - starting_inset
 
-    # Calculate the number of layers (concentric rectangles) we need
-    # Account for starting outside the polygon
-    max_layers_primary = int((primary_length / 2.0 + engagement_offset) / stepover)
-    max_layers_step = int((step_length / 2.0 + engagement_offset) / stepover)
-    num_layers = min(max_layers_primary, max_layers_step)
+    if total_radial_distance <= 0:
+        actual_stepover = stepover_dist
+    else:
+        number_of_intervals = math.ceil(total_radial_distance / stepover_dist)
+        actual_stepover = total_radial_distance / number_of_intervals
 
-    # Generate toolpath commands
-    commands = []
+    Path.Log.debug(f"Spiral: adjusted stepover {stepover_dist:.4f} → {actual_stepover:.4f} mm, intervals={number_of_intervals if total_radial_distance > 0 else 0}")
+
+    # Standard initial_offset (preserves first engagement exactly)
+    initial_offset = -tool_radius + stepover_dist
+
     z = polygon.BoundBox.ZMin
 
-    # Determine spiral direction and starting corner based on milling direction and reverse
-    # Climb = clockwise (inward spiral), Conventional = counter-clockwise
     clockwise = milling_direction == "conventional"
 
-    # Find origin corner (corner with minimum combined projection)
-    origin = facing_common.select_starting_corner(corners, primary_vec, step_vec, "climb")
-    Path.Log.debug(f"Origin corner: {origin}")
-    Path.Log.debug(f"Primary vec: {primary_vec}, Step vec: {step_vec}")
-
-    # Project polygon bounds in s/t space to build axis-aligned rectangles per layer
-    min_s, max_s = facing_common.project_bounds(polygon, primary_vec, origin)
-    min_t, max_t = facing_common.project_bounds(polygon, step_vec, origin)
-    Path.Log.debug(f"S bounds: [{min_s:.2f}, {max_s:.2f}], T bounds: [{min_t:.2f}, {max_t:.2f}]")
-
-    # Start outside polygon - tool center positioned so stepover% of tool engages polygon
-    # Match generate_t_values logic: t = min_t - tool_radius + engagement_amount
-    # For 50% stepover: offset = 0 (on boundary), for 20%: offset = -0.6*radius (outside)
-    tool_radius = tool_diameter / 2.0
-    engagement_amount = tool_diameter * (stepover_percent / 100.0)
-    initial_offset = -tool_radius + engagement_amount
-    k = 0
-
-    def st_to_xy(s, t):
-        # origin + primary_vec*s + step_vec*t using safe vector copies
-        p = FreeCAD.Vector(origin)
-        p = p.add(FreeCAD.Vector(primary_vec).multiply(s))
-        p = p.add(FreeCAD.Vector(step_vec).multiply(t))
-        p.z = z
-        return p
-
-    # Start corner index: 0=(s0,t0)=bottom-left, 1=(s1,t0)=bottom-right, 2=(s1,t1)=top-right, 3=(s0,t1)=top-left
-    # Climb (clockwise=True): start at bottom-left (0), reverse -> top-right (2) - diagonal
-    # Conventional (clockwise=False): start at top-right (2), reverse -> bottom-left (0) - diagonal
-    # Reverse moves to diagonally opposite corner
     start_corner_index = 0 if clockwise else 2
     if reverse:
-        # Move to diagonally opposite corner
         start_corner_index = (start_corner_index + 2) % 4
 
+    commands = []
+    k = 0
     first_move_done = False
-    while True:
-        # Calculate current layer offset (negative for first layer = outside polygon)
-        current_offset = initial_offset + k * stepover
 
-        # When offset is negative (outside), expand rectangle; when positive (inside), shrink it
+    while True:
+        current_offset = initial_offset + k * actual_stepover
+
         s0 = min_s + current_offset
         s1 = max_s - current_offset
         t0 = min_t + current_offset
         t1 = max_t - current_offset
 
-        if not (s0 < s1 and t0 < t1):
+        if s0 >= s1 or t0 >= t1:
             break
 
-        # Build layer corners in fixed order
         corners_st = [(s0, t0), (s1, t0), (s1, t1), (s0, t1)]
 
-        # Build traversal order starting at start_corner_index
         if clockwise:
             order = [(start_corner_index + i) % 4 for i in range(4)]
         else:
             order = [(start_corner_index - i) % 4 for i in range(4)]
 
-        # Map first corner to XY and rapid there once
+        def st_to_xy(s, t):
+            return origin + primary_vec * s + step_vec * t
+
         start_idx = order[0]
-        if k == 0:
-            Path.Log.debug(
-                f"Layer {k}: start_corner_index={start_corner_index}, order={order}, start_idx={start_idx}"
-            )
-            Path.Log.debug(f"Layer {k}: corners_st={corners_st}")
-            Path.Log.debug(f"Layer {k}: corners_st[start_idx]={corners_st[start_idx]}")
         start_xy = st_to_xy(*corners_st[start_idx])
-        if k == 0:
-            Path.Log.debug(f"Layer {k}: start_xy={start_xy}")
+        start_xy.z = z
+
         if not first_move_done:
             commands.append(Path.Command("G0", {"X": start_xy.x, "Y": start_xy.y, "Z": z}))
             first_move_done = True
 
-        # Move along sides 1..3 fully
+        # Sides 1-3: full
         for i in range(1, 4):
             c_xy = st_to_xy(*corners_st[order[i]])
+            c_xy.z = z
             commands.append(Path.Command("G1", {"X": c_xy.x, "Y": c_xy.y, "Z": z}))
 
-        # Prepare next layer's transition point
-        # The 4th side should move along the edge from corner 3 toward corner 0,
-        # stopping where that edge meets the next layer boundary
-        next_offset = current_offset + stepover
+        # Prepare transition to next layer (partial 4th side)
+        next_offset = current_offset + actual_stepover
         s0n = min_s + next_offset
         s1n = max_s - next_offset
         t0n = min_t + next_offset
         t1n = max_t - next_offset
-        valid_next = (
-            s0n < s1n and t0n < t1n and (s1n - s0n) > tool_diameter and (t1n - t0n) > tool_diameter
-        )
 
-        if valid_next:
-            # Calculate the point along the 4th edge where it meets the next layer
-            # For clockwise from corner 0: edge goes from corner 3=(s0,t1) to corner 0=(s0,t0)
-            # Stop at the next layer's t coordinate
+        if s0n < s1n and t0n < t1n:
+            # Determine which edge we are on for the 4th side and compute intersection
+            # the transition point on that edge
             if clockwise:
-                if start_corner_index == 0:  # Edge from (s0,t1) to (s0,t0), stop at t=t0n
-                    transition_xy = st_to_xy(s0, t0n)
-                elif start_corner_index == 1:  # Edge from (s0,t0) to (s1,t0), stop at s=s1n
-                    transition_xy = st_to_xy(s1n, t0)
-                elif start_corner_index == 2:  # Edge from (s1,t0) to (s1,t1), stop at t=t1n
-                    transition_xy = st_to_xy(s1, t1n)
-                else:  # Edge from (s1,t1) to (s0,t1), stop at s=s0n
-                    transition_xy = st_to_xy(s0n, t1)
-            else:
-                # Counter-clockwise - opposite direction
-                if start_corner_index == 0:  # Edge from (s1,t0) to (s0,t0), stop at s=s0n
-                    transition_xy = st_to_xy(s0n, t0)
-                elif start_corner_index == 1:  # Edge from (s1,t1) to (s1,t0), stop at t=t0n
-                    transition_xy = st_to_xy(s1, t0n)
-                elif start_corner_index == 2:  # Edge from (s0,t1) to (s1,t1), stop at s=s1n
-                    transition_xy = st_to_xy(s1n, t1)
-                else:  # Edge from (s0,t0) to (s0,t1), stop at t=t1n
-                    transition_xy = st_to_xy(s0, t1n)
+                if start_corner_index == 0:   transition_xy = st_to_xy(s0, t0n)
+                elif start_corner_index == 1: transition_xy = st_to_xy(s1n, t0)
+                elif start_corner_index == 2:   transition_xy = st_to_xy(s1, t1n)
+                else:                        transition_xy = st_to_xy(s0n, t1)
+            else:  # counter-clockwise
+                if start_corner_index == 0:   transition_xy = st_to_xy(s0n, t0)
+                elif start_corner_index == 1: transition_xy = st_to_xy(s1, t0n)
+                elif start_corner_index == 2: transition_xy = st_to_xy(s1n, t1)
+                else:                        transition_xy = st_to_xy(s0, t1n)
 
-            # Side 4 as partial: move along edge to transition point
-            commands.append(
-                Path.Command("G1", {"X": transition_xy.x, "Y": transition_xy.y, "Z": z})
-            )
+            transition_xy.z = z
+            commands.append(Path.Command("G1", {"X": transition_xy.x, "Y": transition_xy.y, "Z": z}))
             k += 1
         else:
-            # Final: close back to start corner
+            # Final layer - close back to start
             commands.append(Path.Command("G1", {"X": start_xy.x, "Y": start_xy.y, "Z": z}))
             break
 

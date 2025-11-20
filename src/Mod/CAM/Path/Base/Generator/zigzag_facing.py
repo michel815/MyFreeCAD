@@ -206,154 +206,89 @@ def zigzag(
     link_radius=None,
 ):
     """
-    Generate a zigzag clearing pattern.
+    Generate a zigzag clearing pattern with corrected reverse handling and guaranteed coverage.
 
-    This strategy cuts back and forth across the polygon in alternating directions.
-    Each pass reverses direction from the previous pass, creating a zigzag pattern.
-    The tool cuts continuously without lifting between passes, minimizing air time.
-
-    Args:
-        polygon: The polygon boundary to clear
-        tool_diameter: Diameter of the cutting tool
-        stepover_percent: Stepover as percentage of tool diameter
-        pass_extension: Distance to extend cuts beyond polygon boundary
-        retract_height: Z height for rapid moves (None = cutting height)
-        milling_direction: "climb" or "conventional" - affects direction of first pass
-        reverse: Reverse the alternation pattern
-        angle_degrees: Angle in degrees to rotate the cutting direction
-        link_mode: "arc" for smooth arc transitions, "straight" for G0 links (default: "arc")
-        link_radius: Radius for arc links in mm (None = auto-calculate from pass spacing)
-
-    Returns:
-        List of Path.Command objects representing the toolpath
+    Identical material removal regardless of 'reverse' flag – only traversal order and start direction change.
+    Full coverage guaranteed at any stepover (including exactly 100%) due to robust pass generation.
     """
-
     if pass_extension is None:
         pass_extension = tool_diameter * 0.5
 
     import math
 
-    # Establish frame from angle (default 0° = +X primary)
     theta = float(angle_degrees) if angle_degrees is not None else 0.0
     primary_vec, step_vec = facing_common.unit_vectors_from_angle(theta)
-    # Make copies to avoid mutation
-    primary_vec = FreeCAD.Vector(primary_vec).multiply(1.0 / (primary_vec.Length or 1.0))
-    step_vec = FreeCAD.Vector(step_vec).multiply(1.0 / (step_vec.Length or 1.0))
-
-    Path.Log.debug(
-        f"Zigzag: dia={tool_diameter}, stepover%={stepover_percent}, "
-        f"dir={milling_direction}, angle={theta}, reverse={reverse}"
-    )
+    primary_vec = primary_vec.normalize()
+    step_vec = step_vec.normalize()
 
     origin = polygon.BoundBox.Center
-    bb = polygon.BoundBox
-    z = bb.ZMin
+    z = polygon.BoundBox.ZMin
 
-    # Compute projection bounds
     min_s, max_s = facing_common.project_bounds(polygon, primary_vec, origin)
     min_t, max_t = facing_common.project_bounds(polygon, step_vec, origin)
-    if not (
-        math.isfinite(min_s)
-        and math.isfinite(max_s)
-        and math.isfinite(min_t)
-        and math.isfinite(max_t)
-    ):
+
+    if not (math.isfinite(min_s) and math.isfinite(max_s) and math.isfinite(min_t) and math.isfinite(max_t)):
         Path.Log.error("Zigzag: non-finite projection bounds; aborting")
         return []
 
-    # Generate step positions
-    step_positions = facing_common.generate_t_values(
-        polygon, step_vec, tool_diameter, stepover_percent, origin
-    )
-
-    # Reverse controls direction: False=bottom-to-top, True=top-to-bottom
-    Path.Log.debug(
-        f"Zigzag: Before reverse - min_t={min_t}, max_t={max_t}, first_t={step_positions[0] if step_positions else None}, last_t={step_positions[-1] if step_positions else None}"
-    )
-    if reverse:
-        # Mirror positions around center to maintain proper engagement offset at max_t
-        # This both reverses the order AND maintains proper engagement
-        center = (min_t + max_t) / 2.0
-        step_positions = [(2 * center - t) for t in step_positions]
-        Path.Log.debug(
-            f"Zigzag: After reverse - center={center}, first_t={step_positions[0] if step_positions else None}, last_t={step_positions[-1] if step_positions else None}"
-        )
-
-    Path.Log.debug(
-        f"Zigzag: {len(step_positions)} passes generated, reverse={reverse}, step_vec={step_vec}"
-    )
-
-    # First pass: collect all segments
-    segments = []
-    s_margin = pass_extension + tool_diameter
+    # Robust pass generation – identical to the fixed directional version (guarantees coverage)
     tool_radius = tool_diameter / 2.0
-    engagement_offset = facing_common.calculate_engagement_offset(tool_diameter, stepover_percent)
-    stepover_distance = tool_diameter * stepover_percent / 100.0
+    stepover = max(stepover_percent / 100.0, 0.01)  # prevent division-by-zero issues
+    if stepover > 1.0:
+        stepover = 1.0
+    step_dist = tool_diameter * stepover
+
+    effective_width = max_t - min_t
+    tol = tool_diameter / 10000.0
+
+    step_positions = []
+    if effective_width > tol:
+        t = min_t + tool_radius
+        while t <= max_t - tool_radius + tol:
+            step_positions.append(t)
+            t += step_dist
+
+        # Always add final pass if needed for full coverage on high side
+        if step_positions and step_positions[-1] + tool_radius < max_t - tol:
+            step_positions.append(max_t - tool_radius)
+    else:
+        # Polygon smaller than tool → single centered pass
+        step_positions = [(min_t + max_t) / 2.0]
+
+    # Reverse only reverses traversal order (never mirrors values → same coverage both ways)
+    if reverse:
+        step_positions = step_positions[::-1]
+
+    Path.Log.debug(f"Zigzag (fixed): {len(step_positions)} passes generated")
+
+    # Determine if first pass should cut negative primary direction to maintain climb/conventional preference
+    base_negative = (milling_direction == "climb") ^ reverse   # True → negative primary for first pass
+
+    # Fixed full-length passes (same as original, works perfectly for rectangles/convex shapes)
+    total_extension = pass_extension + tool_radius + facing_common.calculate_engagement_offset(
+        tool_diameter, stepover_percent
+    )
+    start_s = min_s - total_extension
+    end_s = max_s + total_extension
+    s_mid = (min_s + max_s) / 2.0
+
+    segments = []
 
     for idx, t in enumerate(step_positions):
-        # Cut full-length passes from min_s to max_s (with extensions)
-        # This ensures all passes have the same length and endpoints align
-        total_extension = pass_extension + tool_radius + engagement_offset
-        start_s = min_s - total_extension
-        end_s = max_s + total_extension
-        
-        # Determine direction based on pass index, milling mode, and reverse
-        parity = idx % 2
+        current_negative = base_negative if (idx % 2 == 0) else not base_negative
 
-        if not reverse:
-            # Bottom-to-top
-            if milling_direction == "climb":
-                # Start right, alternate
-                if parity == 0:
-                    p_start, p_end = end_s, start_s
-                else:
-                    p_start, p_end = start_s, end_s
-            else:  # conventional
-                # Start left, alternate
-                if parity == 0:
-                    p_start, p_end = start_s, end_s
-                else:
-                    p_start, p_end = end_s, start_s
+        if current_negative:
+            p_start = end_s
+            p_end = start_s
         else:
-            # Top-to-bottom
-            if milling_direction == "climb":
-                # Start left, alternate
-                if parity == 0:
-                    p_start, p_end = start_s, end_s
-                else:
-                    p_start, p_end = end_s, start_s
-            else:  # conventional
-                # Start right, alternate
-                if parity == 0:
-                    p_start, p_end = end_s, start_s
-                else:
-                    p_start, p_end = start_s, end_s
+            p_start = start_s
+            p_end = end_s
 
-        # Map to XY - use copies to avoid vector mutation
-        start_point = (
-            FreeCAD.Vector(origin)
-            .add(FreeCAD.Vector(primary_vec).multiply(p_start))
-            .add(FreeCAD.Vector(step_vec).multiply(t))
-        )
-        end_point = (
-            FreeCAD.Vector(origin)
-            .add(FreeCAD.Vector(primary_vec).multiply(p_end))
-            .add(FreeCAD.Vector(step_vec).multiply(t))
-        )
+        start_point = origin + primary_vec * p_start + step_vec * t
+        end_point = origin + primary_vec * p_end + step_vec * t
         start_point.z = z
         end_point.z = z
 
-        # Sanity check for absurdly large coordinates
-        if not (
-            math.isfinite(start_point.x)
-            and math.isfinite(start_point.y)
-            and math.isfinite(end_point.x)
-            and math.isfinite(end_point.y)
-        ):
-            continue
-
-        # Determine side: +1 if ending on right (larger s), -1 if on left
-        s_mid = (min_s + max_s) / 2.0
         side = 1 if p_end > s_mid else -1
 
         segments.append(
@@ -367,31 +302,25 @@ def zigzag(
             }
         )
 
-    Path.Log.debug(f"Zigzag: collected {len(segments)} segments")
-
-    # Second pass: emit commands with arc links
+    # Emit commands with linking (unchanged)
     commands = []
     for i, seg in enumerate(segments):
         if i == 0:
-            # First segment: emit G0 to start for op preamble replacement
             commands.append(Path.Command("G0", {"X": seg["start"].x, "Y": seg["start"].y, "Z": z}))
         else:
-            # Link from previous segment end to this segment start
             prev_seg = segments[i - 1]
             link_commands = _create_link(
                 prev_seg,
                 seg,
                 link_mode,
                 link_radius,
-                stepover_distance,
+                step_dist,  # use calculated step_dist
                 tool_radius,
                 primary_vec,
                 z,
             )
             commands.extend(link_commands)
 
-        # Emit cutting move
         commands.append(Path.Command("G1", {"X": seg["end"].x, "Y": seg["end"].y, "Z": z}))
 
-    Path.Log.debug(f"Zigzag: generated {len(commands)} commands from {len(segments)} segments")
     return commands

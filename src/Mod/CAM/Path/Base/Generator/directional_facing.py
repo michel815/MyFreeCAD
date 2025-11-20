@@ -26,6 +26,13 @@ Directional (unidirectional) facing toolpath generator.
 
 This module implements the unidirectional clearing pattern that cuts in the same
 direction for every pass, providing consistent surface finish.
+
+Feed moves (cutting) are aligned with the angle_degrees argument direction. 
+
+At the end of each cutting pass, the cutter retracts to safe height and moves laterally to
+the start position of the next pass. 
+
+This strategy always maintains either climb or conventional milling direction.
 """
 
 import FreeCAD
@@ -39,43 +46,6 @@ else:
     Path.Log.setLevel(Path.Log.Level.INFO, Path.Log.thisModule())
 
 
-def analyze_rectangle(polygon, axis_preference):
-    """Analyze rectangle to determine orientation and dimensions."""
-    # Extract polygon geometry
-    polygon_info = facing_common.extract_polygon_geometry(polygon)
-    edges = polygon_info["edges"]
-    corners = polygon_info["corners"]
-
-    # Get primary and step edges
-    edge_info = facing_common.select_primary_step_edges(edges, axis_preference)
-
-    # Find reference corner using dot product projections
-    primary_vec = edge_info["primary_vec"]
-    step_vec = edge_info["step_vec"]
-
-    # Find the corner with minimum combined projection (the "origin" corner)
-    min_projection = float("inf")
-    reference_corner = corners[0]
-
-    for corner in corners:
-        # Calculate projections onto both direction vectors
-        primary_proj = corner.dot(primary_vec)
-        step_proj = corner.dot(step_vec)
-        combined_proj = primary_proj + step_proj
-
-        if combined_proj < min_projection:
-            min_projection = combined_proj
-            reference_corner = corner
-
-    return {
-        "primary_vec": primary_vec,
-        "step_vec": step_vec,
-        "primary_length": edge_info["primary_length"],
-        "step_length": edge_info["step_length"],
-        "reference_corner": reference_corner,
-    }
-
-
 def directional(
     polygon,
     tool_diameter,
@@ -86,141 +56,99 @@ def directional(
     reverse=False,
     angle_degrees=None,
 ):
-    """
-    Generate a unidirectional clearing pattern.
 
-    This strategy cuts in the same direction for every pass across the polygon.
-    After each cutting pass, the tool lifts up (rapid move) and repositions to
-    the start of the next pass. All cutting moves go in the same direction,
-    which can provide more consistent surface finish but requires more air time
-    due to the rapid repositioning moves between passes.
-
-    Args:
-        polygon: The polygon boundary to clear (rectangular)
-        tool_diameter: Diameter of the cutting tool
-        stepover_percent: Stepover as percentage of tool diameter
-        pass_extension: Distance to extend cuts beyond polygon boundary for tool disengagement
-        retract_height: Z height for rapid moves (None = cutting height)
-        milling_direction: "climb" or "conventional" - milling direction preference
-        reverse: Reverse the cutting direction for the selected pattern.
-        angle_degrees: Angle in degrees to rotate the cutting direction.
-
-    Returns:
-        List of Path.Command objects representing the toolpath. The list will begin with a G0 to the starting position.
-        It is assumed that the calling function will replace the first move with an appropriate set of entry moves if needed
-    """
     if pass_extension is None:
-        pass_extension = tool_diameter * 0.5  # Default to half tool diameter
+        pass_extension = tool_diameter * 0.5
 
     import math
 
     # 1) Establish frame from angle (default 0° = +X primary)
     theta = float(angle_degrees) if angle_degrees is not None else 0.0
     primary_vec, step_vec = facing_common.unit_vectors_from_angle(theta)
-    # Normalize defensively - make copies to avoid mutation
-    primary_vec = FreeCAD.Vector(primary_vec).multiply(1.0 / (primary_vec.Length or 1.0))
-    step_vec = FreeCAD.Vector(step_vec).multiply(1.0 / (step_vec.Length or 1.0))
+    primary_vec = FreeCAD.Vector(primary_vec).normalize()
+    step_vec = FreeCAD.Vector(step_vec).normalize()
 
     origin = polygon.BoundBox.Center
-    bb = polygon.BoundBox
-    diag = math.hypot(bb.XLength, bb.YLength)
-
-    Path.Log.debug(
-        f"Directional: dia={tool_diameter}, stepover%={stepover_percent}, "
-        f"dir={milling_direction}, angle={theta}, reverse={reverse}"
-    )
-
     # 2) Compute projection bounds
     min_s, max_s = facing_common.project_bounds(polygon, primary_vec, origin)
     min_t, max_t = facing_common.project_bounds(polygon, step_vec, origin)
-    if not (
-        math.isfinite(min_s)
-        and math.isfinite(max_s)
-        and math.isfinite(min_t)
-        and math.isfinite(max_t)
-    ):
+
+    if not (math.isfinite(min_s) and math.isfinite(max_s) and math.isfinite(min_t) and math.isfinite(max_t)):
         Path.Log.error("Directional: non-finite projection bounds; aborting")
         return []
-    # 3) Steps along t
-    step_positions = facing_common.generate_t_values(
-        polygon, step_vec, tool_diameter, stepover_percent, origin
-    )
-    # Reverse order if requested (top-to-bottom instead of bottom-to-top)
+
+    # 3) Generate step positions along t – fixed to always fully clear (including at exactly 100%)
+    r = tool_diameter / 2.0
+    stepover_factor = max(stepover_percent / 100.0, 0.01)
+    step_dist = tool_diameter * stepover_factor
+    if step_dist > tool_diameter * 1.000001:
+        step_dist = tool_diameter
+
+    effective_width = max_t - min_t
+    tol = tool_diameter / 10000.0
+
+    step_positions = []
+    if effective_width > tol:
+        t = min_t + r
+        while t <= max_t - r + tol:
+            step_positions.append(t)
+            t += step_dist
+
+        # Always ensure the high side is covered – add extra pass if needed (this fixes the 100% stepover bug)
+        if step_positions and step_positions[-1] + r < max_t - tol:
+            step_positions.append(max_t - r)
+
+    # If polygon is smaller than tool diameter → single centered pass
+    if not step_positions:
+        step_positions = [(min_t + max_t) / 2.0]
+
+    # Reverse order only (do NOT mirror the values) → this fixes the inconsistency when reverse=True
     if reverse:
-        # Mirror positions around center to maintain proper engagement at max_t
-        # This both reverses the order AND maintains proper engagement
-        center = (min_t + max_t) / 2.0
-        step_positions = [(2 * center - t) for t in step_positions]
-    Path.Log.debug(f"Directional: {len(step_positions)} passes generated")
+        step_positions = step_positions[::-1]
+
+    Path.Log.debug(f"Directional: {len(step_positions)} passes generated (fixed version)")
 
     # 4) Slice and emit
     commands = []
     z = polygon.BoundBox.ZMin
     s_margin = pass_extension + tool_diameter
     kept_segments = 0
-    skipped_segments = 0
 
     for t in step_positions:
         intervals = facing_common.slice_wire_segments(polygon, primary_vec, step_vec, t, origin)
-        # If no intervals found (pass is outside polygon), skip this pass
         if not intervals:
-            skipped_segments += 1
             continue
+
         for s0, s1 in intervals:
-            # Extend in primary direction by pass_extension + tool_radius + engagement
-            # This ensures the tool fully clears the polygon boundary
             tool_radius = tool_diameter / 2.0
-            engagement_offset = facing_common.calculate_engagement_offset(
-                tool_diameter, stepover_percent
-            )
+            engagement_offset = facing_common.calculate_engagement_offset(tool_diameter, stepover_percent)
             total_extension = pass_extension + tool_radius + engagement_offset
+
             start_s = s0 - total_extension
             end_s = s1 + total_extension
-            # Clip to safe bounds
+
             start_s = max(start_s, min_s - s_margin)
             end_s = min(end_s, max_s + s_margin)
+
             if end_s <= start_s:
-                skipped_segments += 1
                 continue
 
-            # Determine cutting direction based on milling_direction and reverse
-            # When direction of travel reverses, cutting direction must flip to maintain climb/conventional
-            # Bottom-to-top: climb=right-to-left, conventional=left-to-right
-            # Top-to-bottom: climb=left-to-right, conventional=right-to-left
+            # Determine cutting direction (climb/conventional) – flip primary direction when reverse=True to maintain milling direction
             if milling_direction == "climb":
                 if reverse:
-                    p_start, p_end = start_s, end_s  # left-to-right for top-to-bottom
+                    p_start, p_end = start_s, end_s
                 else:
-                    p_start, p_end = end_s, start_s  # right-to-left for bottom-to-top
+                    p_start, p_end = end_s, start_s
             else:  # conventional
                 if reverse:
-                    p_start, p_end = end_s, start_s  # right-to-left for top-to-bottom
+                    p_start, p_end = end_s, start_s
                 else:
-                    p_start, p_end = start_s, end_s  # left-to-right for bottom-to-top
+                    p_start, p_end = start_s, end_s
 
-            # Map to XY - use copies to avoid vector mutation
-            start_point = (
-                FreeCAD.Vector(origin)
-                .add(FreeCAD.Vector(primary_vec).multiply(p_start))
-                .add(FreeCAD.Vector(step_vec).multiply(t))
-            )
-            end_point = (
-                FreeCAD.Vector(origin)
-                .add(FreeCAD.Vector(primary_vec).multiply(p_end))
-                .add(FreeCAD.Vector(step_vec).multiply(t))
-            )
+            start_point = origin + primary_vec * p_start + step_vec * t
+            end_point = origin + primary_vec * p_end + step_vec * t
             start_point.z = z
             end_point.z = z
-
-            # Sanity check for absurdly large coordinates
-            if not (
-                math.isfinite(start_point.x)
-                and math.isfinite(start_point.y)
-                and math.isfinite(end_point.x)
-                and math.isfinite(end_point.y)
-            ):
-                continue
-            # Do NOT clamp XY after mapping; we already clipped s-range and t was selected from bbox.
 
             if commands:
                 if retract_height is not None:
@@ -228,15 +156,10 @@ def directional(
                     commands.append(Path.Command("G0", {"X": start_point.x, "Y": start_point.y}))
                     commands.append(Path.Command("G0", {"Z": z}))
                 else:
-                    commands.append(
-                        Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z})
-                    )
+                    commands.append(Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z}))
+
             else:
-                # First segment: emit a simple G0 to XYZ start position.
-                # The operation will replace this with its own preamble sequence.
-                commands.append(
-                    Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z})
-                )
+                commands.append(Path.Command("G0", {"X": start_point.x, "Y": start_point.y, "Z": z}))
 
             commands.append(Path.Command("G1", {"X": end_point.x, "Y": end_point.y, "Z": z}))
             kept_segments += 1

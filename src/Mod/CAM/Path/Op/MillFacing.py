@@ -316,14 +316,13 @@ class ObjectMillFacing(PathOp.ObjectOp):
             # From the upward-facing faces, select the highest one
             top_face = max(z_up_faces, key=lambda f: f.BoundBox.ZMax)
             Path.Log.debug(f"Selected top face ZMax: {top_face.BoundBox.ZMax}")
-            wire = top_face.OuterWire
-            Path.Log.debug(f"Wire vertices: {len(wire.Vertexes)}")
+            boundary_wire = top_face.OuterWire
+            Path.Log.debug(f"Wire vertices: {len(boundary_wire.Vertexes)}")
         else:
             Path.Log.error("No stock found for facing operation")
             raise ValueError("No stock found for facing operation")
 
-        # Preserve the original face wire; only Spiral uses a rotated bounding wire.
-        original_wire = wire
+        boundary_wire = boundary_wire.makeOffset2D(obj.StockExtension.Value, 2) #offset with interesection joins
 
         # Determine milling direction
         milling_direction = "climb" if obj.CutMode == "Climb" else "conventional"
@@ -335,37 +334,13 @@ class ObjectMillFacing(PathOp.ObjectOp):
         )
         retract_height = obj.SafeHeight.Value
 
-        if hasattr(obj, "StockExtension"):
-            Path.Log.debug(f"Stock extension: {obj.StockExtension.Value}")
-            stock_extension = obj.StockExtension.Value
-        else:
-            Path.Log.debug("No stock extension found")
-            stock_extension = 0.0
-
-        # Expand the original wire to include stock extension
-        if stock_extension > 0.0:
-            Path.Log.debug(f"Expanding wire by stock extension: {stock_extension}")
-            try:
-                expanded_wire = original_wire.makeOffset2D(stock_extension)
-                original_wire = expanded_wire
-                Path.Log.debug(f"Expanded wire vertices: {len(original_wire.Vertexes)}")
-            except Exception as e:
-                Path.Log.error(f"Error expanding wire with stock extension: {e}")
-                Path.Log.warning("Using original wire without expansion")
-
-        Path.Log.debug(
-            f"Milling direction: {milling_direction}, StepOver: {obj.StepOver}, stepover_percent: {stepover_percent}"
-        )
-        Path.Log.debug(f"Clearing pattern: {obj.ClearingPattern}")
-        Path.Log.debug(f"Pass extension: {pass_extension}, Retract height: {retract_height}")
-
         # Generate the base toolpath for one depth level based on clearing pattern
         try:
             if obj.ClearingPattern == "Spiral":
                 # Spiral has different signature - no pass_extension or retract_height
                 Path.Log.debug("Generating spiral toolpath")
                 base_commands = spiral_facing.spiral(
-                    polygon=original_wire,
+                    polygon=boundary_wire,
                     tool_diameter=tool_diameter,
                     stepover_percent=stepover_percent,
                     milling_direction=milling_direction,
@@ -375,7 +350,7 @@ class ObjectMillFacing(PathOp.ObjectOp):
             elif obj.ClearingPattern == "ZigZag":
                 Path.Log.debug("Generating zigzag toolpath")
                 base_commands = zigzag_facing.zigzag(
-                    polygon=original_wire,
+                    polygon=boundary_wire,
                     tool_diameter=tool_diameter,
                     stepover_percent=stepover_percent,
                     pass_extension=pass_extension,
@@ -387,7 +362,7 @@ class ObjectMillFacing(PathOp.ObjectOp):
             elif obj.ClearingPattern == "Bidirectional":
                 Path.Log.debug("Generating bidirectional toolpath")
                 base_commands = bidirectional_facing.bidirectional(
-                    polygon=original_wire,
+                    polygon=boundary_wire,
                     tool_diameter=tool_diameter,
                     stepover_percent=stepover_percent,
                     pass_extension=pass_extension,
@@ -398,7 +373,7 @@ class ObjectMillFacing(PathOp.ObjectOp):
             elif obj.ClearingPattern == "Directional":
                 Path.Log.debug("Generating directional toolpath")
                 base_commands = directional_facing.directional(
-                    polygon=original_wire,
+                    polygon=boundary_wire,
                     tool_diameter=tool_diameter,
                     stepover_percent=stepover_percent,
                     pass_extension=pass_extension,
@@ -417,6 +392,13 @@ class ObjectMillFacing(PathOp.ObjectOp):
         except Exception as e:
             Path.Log.error(f"Error generating toolpath: {e}")
             raise
+
+        # clear commandlist
+        self.commandlist = []
+        
+        # Be safe. Add first G0 to clearance height
+        targetZ = obj.ClearanceHeight.Value
+        self.commandlist.append(Path.Command("G0", {"Z": targetZ}))
 
         # Process each step-down using iterator protocol and add to commandlist
         depth_count = 0
@@ -661,70 +643,66 @@ class ObjectMillFacing(PathOp.ObjectOp):
                 # Prefer Z-only to avoid non-numeric XY issues
                 self.commandlist.append(Path.Command("G0", {"Z": targetZ}))
 
-        # Sanitize commands: ensure full XYZ continuity and remove zero-length/invalid/absurd moves
-        sanitized = []
-        curX = curY = curZ = None
-        # Compute XY bounds from original wire
-        try:
-            bb = original_wire.BoundBox
-            import math
+        # # Sanitize commands: ensure full XYZ continuity and remove zero-length/invalid/absurd moves
+        # sanitized = []
+        # curX = curY = curZ = None
+        # # Compute XY bounds from original wire
+        # try:
+        #     bb = boundary_wire.BoundBox
+        #     import math
 
-            diag = math.hypot(bb.XLength, bb.YLength)
-            xy_limit = max(1.0, diag * 10.0)
-        except Exception:
-            xy_limit = 1e6
-        for idx, cmd in enumerate(self.commandlist):
-            params = dict(cmd.Parameters)
-            # Carry forward
-            if curX is not None:
-                params.setdefault("X", curX)
-                params.setdefault("Y", curY)
-                params.setdefault("Z", curZ)
-            # Extract
-            X = params.get("X")
-            Y = params.get("Y")
-            Z = params.get("Z")
-            # Skip if any is None
-            if X is None or Y is None or Z is None:
-                Path.Log.warning(f"Dropping cmd {idx} missing coords: {cmd.Name} {cmd.Parameters}")
-                continue
-            # Skip NaN/inf
-            try:
-                _ = float(X) + float(Y) + float(Z)
-            except Exception:
-                Path.Log.warning(
-                    f"Dropping cmd {idx} non-finite coords: {cmd.Name} {cmd.Parameters}"
-                )
-                continue
-            # Debug: large finite XY - log but keep for analysis (do not drop)
-            if abs(X) > xy_limit or abs(Y) > xy_limit:
-                Path.Log.warning(f"Large XY detected (limit {xy_limit}): {cmd.Name} {params}")
-            # Skip zero-length
-            if (
-                curX is not None
-                and abs(X - curX) <= 1e-12
-                and abs(Y - curY) <= 1e-12
-                and abs(Z - curZ) <= 1e-12
-            ):
-                continue
+        #     diag = math.hypot(bb.XLength, bb.YLength)
+        #     xy_limit = max(1.0, diag * 10.0)
+        # except Exception:
+        #     xy_limit = 1e6
+        # for idx, cmd in enumerate(self.commandlist):
+        #     params = dict(cmd.Parameters)
+        #     # Carry forward
+        #     if curX is not None:
+        #         params.setdefault("X", curX)
+        #         params.setdefault("Y", curY)
+        #         params.setdefault("Z", curZ)
+        #     # Extract
+        #     X = params.get("X")
+        #     Y = params.get("Y")
+        #     Z = params.get("Z")
+        #     # Skip NaN/inf
+        #     try:
+        #         _ = float(X) + float(Y) + float(Z)
+        #     except Exception:
+        #         Path.Log.warning(
+        #             f"Dropping cmd {idx} non-finite coords: {cmd.Name} {cmd.Parameters}"
+        #         )
+        #         continue
+        #     # Debug: large finite XY - log but keep for analysis (do not drop)
+        #     if abs(X) > xy_limit or abs(Y) > xy_limit:
+        #         Path.Log.warning(f"Large XY detected (limit {xy_limit}): {cmd.Name} {params}")
+        #     # Skip zero-length
+        #     if (
+        #         curX is not None
+        #         and abs(X - curX) <= 1e-12
+        #         and abs(Y - curY) <= 1e-12
+        #         and abs(Z - curZ) <= 1e-12
+        #     ):
+        #         continue
 
-            # Preserve I, J, K parameters for arc commands (G2/G3)
-            if cmd.Name in ["G2", "G3"]:
-                arc_params = {"X": X, "Y": Y, "Z": Z}
-                if "I" in params:
-                    arc_params["I"] = params["I"]
-                if "J" in params:
-                    arc_params["J"] = params["J"]
-                if "K" in params:
-                    arc_params["K"] = params["K"]
-                if "R" in params:
-                    arc_params["R"] = params["R"]
-                sanitized.append(Path.Command(cmd.Name, arc_params))
-            else:
-                sanitized.append(Path.Command(cmd.Name, {"X": X, "Y": Y, "Z": Z}))
-            curX, curY, curZ = X, Y, Z
+        #     # Preserve I, J, K parameters for arc commands (G2/G3)
+        #     if cmd.Name in ["G2", "G3"]:
+        #         arc_params = {"X": X, "Y": Y, "Z": Z}
+        #         if "I" in params:
+        #             arc_params["I"] = params["I"]
+        #         if "J" in params:
+        #             arc_params["J"] = params["J"]
+        #         if "K" in params:
+        #             arc_params["K"] = params["K"]
+        #         if "R" in params:
+        #             arc_params["R"] = params["R"]
+        #         sanitized.append(Path.Command(cmd.Name, arc_params))
+        #     else:
+        #         sanitized.append(Path.Command(cmd.Name, {"X": X, "Y": Y, "Z": Z}))
+        #     curX, curY, curZ = X, Y, Z
 
-        self.commandlist = sanitized
+        # self.commandlist = sanitized
 
         # Apply feedrates to the entire commandlist, with debug on failure
         try:
